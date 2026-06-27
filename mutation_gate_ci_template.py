@@ -6,7 +6,7 @@ def score_to_band(score: float) -> str:
     """
     if score < 0.0 or score > 1.0:
         raise ValueError(f"score must be in [0.0, 1.0], got {score}")
-    if score < 0.5:
+    if score < 0.6:
         return "fail"
     if score < 0.8:
         return "warn"
