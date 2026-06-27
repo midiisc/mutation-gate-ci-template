@@ -1,0 +1,95 @@
+# TDV mutation gate — wires `mutmut run` into PR checks.
+# Per AGENTS.md m0134 §4 (80% mutation-score floor) + tdv-mutation-gate plugin (Q201).
+# Honors per-project opt-out via .tdv-mutation-gate.local.json (I8).
+name: mutation-gate
+
+on:
+  pull_request:
+    paths:
+      - "**.py"
+      - "setup.cfg"
+      - "pyproject.toml"
+      - ".github/workflows/mutation-gate.yml"
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  mutation-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        run: |
+          uv venv .venv --python 3.12
+          source .venv/bin/activate
+          uv pip install pytest mutmut
+
+      # Per-project opt-out (I8): bail before running mutmut if disabled.
+      - name: Check opt-out
+        id: optout
+        run: |
+          if [ -f .tdv-mutation-gate.local.json ]; then
+            ENABLED=$(python3 -c "import json; d=json.load(open('.tdv-mutation-gate.local.json')); print('true' if d.get('enabled', True) else 'false')")
+            if [ "$ENABLED" = "false" ]; then
+              echo "enabled=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::Mutation gate disabled via .tdv-mutation-gate.local.json"
+              exit 0
+            fi
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run mutmut
+        if: steps.optout.outputs.enabled == 'true'
+        run: |
+          source .venv/bin/activate
+          mutmut run 2>&1 | tee mutmut-stdout.log
+
+      - name: Parse mutation score
+        if: steps.optout.outputs.enabled == 'true'
+        id: parse
+        run: |
+          source .venv/bin/activate
+          # mutmut doesn't ship a JSON reporter — parse its stdout
+          KILLED=$(grep -oE "🎉 [0-9]+" mutmut-stdout.log | tail -1 | grep -oE "[0-9]+")
+          SURVIVED=$(grep -oE "🙁 [0-9]+" mutmut-stdout.log | tail -1 | grep -oE "[0-9]+")
+          TOTAL=$((KILLED + SURVIVED))
+          if [ "$TOTAL" -eq 0 ]; then
+            echo "::error::mutmut produced 0 mutants — check setup.cfg [mutmut] source_paths"
+            exit 2
+          fi
+          SCORE=$(python3 -c "print(round($KILLED / $TOTAL * 100, 2))")
+          echo "killed=$KILLED" >> "$GITHUB_OUTPUT"
+          echo "survived=$SURVIVED" >> "$GITHUB_OUTPUT"
+          echo "score=$SCORE" >> "$GITHUB_OUTPUT"
+          echo "::notice::Mutation score: ${SCORE}% (${KILLED} killed / ${SURVIVED} survived of ${TOTAL})"
+
+      - name: Enforce threshold
+        if: steps.optout.outputs.enabled == 'true'
+        run: |
+          # m0134 §4 floor: 80% default. Override via .tdv-mutation-gate.local.json threshold_pct.
+          THRESHOLD=80
+          if [ -f .tdv-mutation-gate.local.json ]; then
+            THRESHOLD=$(python3 -c "import json; d=json.load(open('.tdv-mutation-gate.local.json')); print(d.get('threshold_pct', 80))")
+          fi
+          SCORE="${{ steps.parse.outputs.score }}"
+          echo "Threshold: ${THRESHOLD}%, actual: ${SCORE}%"
+          python3 -c "
+          threshold = ${THRESHOLD}
+          score = ${SCORE}
+          assert score >= threshold, f'mutation score {score}% < threshold {threshold}% — PR blocked by tdv-mutation-gate'
+          print(f'PASS: {score}% >= {threshold}%')
+          "
