@@ -12,6 +12,7 @@ on:
       - ".github/workflows/mutation-gate.yml"
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
